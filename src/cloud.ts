@@ -1,5 +1,9 @@
 import { createClient, type Session, type SupabaseClient } from '@supabase/supabase-js';
 import type { Circle, Entry, Person, Recurring } from './ledger';
+import type {ImportEntry} from './imports';
+import type {MovementRow,PersonalMovement} from './personal';
+import {validateAssistantRequest,validateAssistantResult} from '../supabase/functions/_shared/tabby-assistant-contract.ts';
+import type {AssistantPayload,AssistantResult} from '../supabase/functions/_shared/tabby-assistant-contract.ts';
 
 type Row = Record<string, any>;
 export type CloudEntry = Entry & { recurrenceKey?: string };
@@ -65,8 +69,9 @@ export class Cloud {
     const [circles, members, entries, recurring] = await Promise.all([
       get('tabby_circles'), get('tabby_members'), get('tabby_entries'), get('tabby_recurring'),
     ]);
+    const movements=circles.some(c=>c.personal_only===true)?await get('tabby_personal_movements'):[];
     return circles.map(c => ({
-      id: c.id, ownerId: c.owner_id, name: c.name, emoji: c.emoji,
+      id: c.id, ownerId: c.owner_id, name: c.name, emoji: c.emoji, personalOnly:c.personal_only===true, personalMovements:c.personal_only===true?movements.filter(m=>m.circle_id===c.id).map(m=>({id:m.id,batchId:m.batch_id,title:m.title,kind:m.kind,direction:m.direction,amount:m.amount,date:m.date,status:m.status,createdAt:m.created_at} as PersonalMovement)):undefined,
       members: members.filter(m => m.circle_id === c.id).map(m => ({ id: m.id, name: m.name, color: m.color, userId: m.user_id || undefined } as Person)),
       entries: entries.filter(e => e.circle_id === c.id).map(e => ({
         id: e.id, kind: e.kind, title: e.title, amount: e.amount, payerId: e.payer_id,
@@ -74,7 +79,7 @@ export class Cloud {
         vendor: e.vendor || undefined, category: e.category || undefined, note: e.note || undefined,
         status: e.status, createdBy: e.created_by, confirmedBy: e.confirmed_by || undefined,
         createdAt: e.created_at, recurrenceKey: e.recurrence_key || undefined,
-        recurringId: e.recurrence_key?.split(':')[0],
+        recurringId: e.recurrence_key?.split(':')[0], importBatchId: e.import_batch_id || undefined,
       } as CloudEntry)),
       recurring: recurring.filter(r => r.circle_id === c.id).map(r => ({
         id: r.id, createdBy: r.created_by, title: r.title, amount: r.amount, payerId: r.payer_id, shares: r.shares,
@@ -91,6 +96,15 @@ export class Cloud {
   async createCircle(name: string, personName: string, emoji = '🏡'): Promise<string> {
     return (await this.command('create_circle', { name, personName, emoji })).id;
   }
+  async createPersonal(name:string,personName:string):Promise<string>{
+    const {data,error}=await this.client.rpc('tabby_create_personal_ledger',{ledger_name:name,person_name:personName});if(error||!data?.id)throw Error(error?.message||'Could not create the private ledger.');return data.id;
+  }
+  async importMovements(circleId:string,batchId:string,rows:MovementRow[]):Promise<void>{
+    const {data,error}=await this.client.rpc('tabby_import_personal_movements',{circle_id:circleId,batch_id:batchId,movement_rows:rows});if(error||data?.status!=='imported')throw Error(error?.message||'Could not save the informational movements.');
+  }
+  async undoMovements(circleId:string,batchId:string):Promise<void>{
+    const {error}=await this.client.rpc('tabby_undo_personal_movements',{circle_id:circleId,batch_id:batchId});if(error)throw Error(error.message);
+  }
   async addPerson(circleId: string, name: string, color?: string): Promise<string> {
     return (await this.command('add_person', { circleId, name, color })).id;
   }
@@ -106,6 +120,19 @@ export class Cloud {
     return (await this.command('add_entry', { ...entry, circleId,
       recurrenceKey: entry.recurrenceKey || (entry.recurringId ? `${entry.recurringId}:${entry.date}` : undefined),
     })).id;
+  }
+  async askAssistant(circleId:string,payload:AssistantPayload):Promise<AssistantResult> {
+    const request=validateAssistantRequest({circleId,consent:true,payload});
+    const {data,error}=await this.client.functions.invoke('tabby-assistant',{body:request});
+    if(error||!data)throw Error('AI assistance could not complete. Manual import remains available.');
+    return validateAssistantResult(data.result,request.payload);
+  }
+  async importExpenses(circleId:string,batchId:string,rows:ImportEntry[]):Promise<void> {
+    const {data,error}=await this.client.rpc('tabby_import_expenses',{circle_id:circleId,batch_id:batchId,expense_rows:rows});
+    if(error)throw new Error(error.message);if(!data||data.status!=='imported')throw new Error('This batch was not imported. Refresh to review its history.');
+  }
+  async undoImport(circleId:string,batchId:string):Promise<void> {
+    const {error}=await this.client.rpc('tabby_undo_import',{circle_id:circleId,batch_id:batchId});if(error)throw new Error(error.message);
   }
   async confirmPayment(id: string): Promise<void> { await this.command('confirm_payment', { id }); }
   async voidEntry(id: string, reason?: string): Promise<void> { await this.command('void_entry', { id, reason }); }

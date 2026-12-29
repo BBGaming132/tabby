@@ -1,3 +1,4 @@
+import type {PersonalMovement} from './personal.ts';
 /** Money is stored exclusively as integer USD cents. No floating point balances. */
 export interface Person { id: string; name: string; color?: string; userId?: string }
 export interface Share { personId: string; amount: number }
@@ -19,6 +20,7 @@ export interface Entry {
   createdAt?: string;
   recurringId?: string;
   recurrenceKey?: string;
+  importBatchId?: string;
 }
 export interface Recurring {
   id: string;
@@ -37,6 +39,8 @@ export interface Recurring {
 export interface Circle {
   id: string;
   ownerId?: string;
+  personalOnly?: boolean;
+  personalMovements?: PersonalMovement[];
   name: string;
   emoji?: string;
   members: Person[];
