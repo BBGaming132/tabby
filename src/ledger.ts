@@ -19,6 +19,7 @@ export interface Entry {
   createdAt?: string;
   recurringId?: string;
   recurrenceKey?: string;
+  importBatchId?: string;
 }
 export interface Recurring {
   id: string;

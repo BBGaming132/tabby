@@ -13,10 +13,10 @@ A phone-first shared IOU tracker for family, partners, and friends. Keep expense
 - Monthly recurring bill forecasts that become debts only after review and posting.
 - Expiring, single-use invitations for people added to a circle.
 - Authenticated shared accounts backed by Supabase and row-level access controls.
-- Search, CSV export, and a fictional browser-local demo.
+- Search, CSV export, reviewed expense import from mapped bank CSV or a user-mediated Tabby JSON handoff, and a fictional browser-local demo.
 - Responsive desktop and phone layouts, with accessible controls and no disabled browser zoom.
 
-Read the [user guide](docs/PRODUCT.md) for examples and privacy details. Read [bank connection planning](docs/BANK-CONNECTIONS.md) for the researched Plaid option. Bank import and background notifications are not enabled.
+Read the [user guide](docs/PRODUCT.md) for examples and privacy details. Read [bank connection planning](docs/BANK-CONNECTIONS.md) for the researched Plaid option. Automatic bank connections and background notifications are not enabled. [Reviewed expense import](docs/IMPORT.md) supports selected posted USD expenses without a direct bank connection.
 
 ## Run locally
 
@@ -39,7 +39,7 @@ The production build is written to `dist/`. Keep `package-lock.json` committed s
 
 ## Backend
 
-The backend installation script is in [backend/schema.sql](backend/schema.sql). For this installation, the additive Tabby schema is installed in the existing free `jarvis-kitchen` Supabase project. It uses `tabby_` tables and dedicated private helper functions. Existing applications keep their tables; Tabby shares the project’s authentication service and resource allowances. To deploy independently, review and install the schema in your own Supabase project and replace the public build configuration.
+The backend installation script is in [backend/schema.sql](backend/schema.sql). Apply [backend/import-expenses.sql](backend/import-expenses.sql) after schema/recurring-corrections before publishing the import UI, and test in isolation first. For this installation, the additive Tabby schema is installed in the existing free `jarvis-kitchen` Supabase project. It uses `tabby_` tables and dedicated private helper functions. Existing applications keep their tables; Tabby shares the project’s authentication service and resource allowances. To deploy independently, review and install the schema in your own Supabase project and replace the public build configuration.
 
 Live signup requires Supabase email delivery configured for your family’s addresses. The default Supabase email service is intended for testing and may restrict recipients; configure a supported custom SMTP provider before relying on family self-signup, confirmation, or password recovery. Add the deployed app URL to the allowed authentication redirects. Do not disable confirmation to work around delivery failures.
 
@@ -58,7 +58,7 @@ GitHub Pages hosts the compiled frontend; Supabase handles authentication and pr
 5. Configure the deployed URL in Supabase's authentication URL settings for supported confirmation and recovery redirects. Keep redirects limited to URLs you control.
 6. Test sign-up, email confirmation, invitation acceptance, password recovery, and payment confirmation with separate real accounts before sharing the app with the family. Email delivery and deployed authentication redirects remain unverified for this installation; do not assume family signup is ready.
 
-GitHub Pages cannot run secret-bearing server endpoints or bank webhooks. Keep those on a separate backend if bank import is added later. This is a personal, noncommercial tracker; review [GitHub Pages usage limits](https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits) before changing its scope.
+GitHub Pages cannot run secret-bearing server endpoints or bank webhooks. The reviewed import uses authenticated SQL RPC only and never contains a secret model key. Keep those on a separate backend if bank import is added later. This is a personal, noncommercial tracker; review [GitHub Pages usage limits](https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits) before changing its scope.
 
 ## Free backend choices
 

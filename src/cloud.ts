@@ -1,5 +1,6 @@
 import { createClient, type Session, type SupabaseClient } from '@supabase/supabase-js';
 import type { Circle, Entry, Person, Recurring } from './ledger';
+import type {ImportEntry} from './imports';
 
 type Row = Record<string, any>;
 export type CloudEntry = Entry & { recurrenceKey?: string };
@@ -74,7 +75,7 @@ export class Cloud {
         vendor: e.vendor || undefined, category: e.category || undefined, note: e.note || undefined,
         status: e.status, createdBy: e.created_by, confirmedBy: e.confirmed_by || undefined,
         createdAt: e.created_at, recurrenceKey: e.recurrence_key || undefined,
-        recurringId: e.recurrence_key?.split(':')[0],
+        recurringId: e.recurrence_key?.split(':')[0], importBatchId: e.import_batch_id || undefined,
       } as CloudEntry)),
       recurring: recurring.filter(r => r.circle_id === c.id).map(r => ({
         id: r.id, createdBy: r.created_by, title: r.title, amount: r.amount, payerId: r.payer_id, shares: r.shares,
@@ -106,6 +107,13 @@ export class Cloud {
     return (await this.command('add_entry', { ...entry, circleId,
       recurrenceKey: entry.recurrenceKey || (entry.recurringId ? `${entry.recurringId}:${entry.date}` : undefined),
     })).id;
+  }
+  async importExpenses(circleId:string,batchId:string,rows:ImportEntry[]):Promise<void> {
+    const {data,error}=await this.client.rpc('tabby_import_expenses',{circle_id:circleId,batch_id:batchId,expense_rows:rows});
+    if(error)throw new Error(error.message);if(!data||data.status!=='imported')throw new Error('This batch was not imported. Refresh to review its history.');
+  }
+  async undoImport(circleId:string,batchId:string):Promise<void> {
+    const {error}=await this.client.rpc('tabby_undo_import',{circle_id:circleId,batch_id:batchId});if(error)throw new Error(error.message);
   }
   async confirmPayment(id: string): Promise<void> { await this.command('confirm_payment', { id }); }
   async voidEntry(id: string, reason?: string): Promise<void> { await this.command('void_entry', { id, reason }); }

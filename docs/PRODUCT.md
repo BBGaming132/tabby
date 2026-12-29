@@ -58,4 +58,4 @@ A demo persona switch is for exploring the example only. Live account permission
 - Send background reminders while the app is closed.
 - Convert between currencies.
 
-See [bank connection planning](BANK-CONNECTIONS.md) for the researched path to an optional future bank inbox.
+See [reviewed expense import](IMPORT.md) for CSV upload and the ChatGPT handoff. See [bank connection planning](BANK-CONNECTIONS.md) for the researched path to an optional future bank inbox.

@@ -126,6 +126,31 @@ test('demo cannot create invitations or leak a fake shared link',async()=>{
   await act(async()=>assert.rejects(latest.createInvite('mom'),/Sign in to invite/));
 });
 
+test('import entry point previews, blocks duplicates, requires scope review and undoes exactly one batch',async()=>{
+ await mount([circle({entries:[{...expense(),payerId:'you',id:'existing',status:'confirmed'}]})]);
+ await click(button('Import expenses'));assert.ok(document.querySelector('#import-source'));
+ await fill('#import-source',`date,description,amount_usd
+${today},Shared groceries,100.00
+${today},Sample lunch,13.37
+${today},Sample lunch,13.37
+${today},Snack,2.00`);
+ await click(button('Preview expenses'));assert.equal(saved().entries.length,1);assert.equal(document.querySelectorAll('.import-row.duplicate').length,2);
+ await click(button('Select all eligible'));assert.ok(button('Save 2 reviewed expenses').disabled);
+ await click(document.querySelector('[aria-label="Expense 2: Mom"]'));
+ await click(document.querySelector('.import-confirm input'));assert.equal(button('Save 2 reviewed expenses').disabled,false);
+ await click(button('Save 2 reviewed expenses'));assert.equal(saved().entries.length,3);const imported=saved().entries.filter(e=>e.importBatchId);assert.equal(imported.length,2);assert.equal(imported[0].importBatchId,imported[1].importBatchId);assert.deepEqual(imported[0].shares,[{personId:'you',amount:669},{personId:'mom',amount:668}]);assert.deepEqual(imported[1].shares,[{personId:'you',amount:200}]);assert.equal(imported.every(e=>e.kind==='expense'),true);
+ await click(document.querySelector('[aria-label="Close dialog"]'));await mount(undefined,false);await click(button('Import expenses'));await click(button('Undo batch'));assert.equal(saved().entries.filter(e=>e.status==='void').length,0);await click(button('Confirm undo'));assert.equal(saved().entries.filter(e=>e.importBatchId&&e.status==='void').length,2);assert.equal(saved().entries.find(e=>e.id==='existing').status,'confirmed');
+});
+
+test('bank CSV UI maps only selected columns and makes opposite sign exclusion explicit',async()=>{
+ await mount();await click(button('Import expenses'));await fill('#import-source','Date,Memo,Charge,Account\n12/1/2026,Fake coffee,-3.25,999999\n12/2/2026,Fake refund,5.00,999999');await click(button('Map a bank CSV’s own columns'));await fill('#map-date','0');await fill('#map-description','1');await fill('#map-amount','2');await fill('#map-date-format','mdy');await fill('#map-sign','negative');await click(button('Preview mapped expenses'));assert.equal(document.querySelectorAll('.import-row').length,1);assert.match(document.body.textContent,/opposite-sign or zero rows excluded/);assert.equal(document.body.textContent.includes('999999'),false);assert.equal(saved().entries.length,0);await click(button('Select all eligible'));await click(document.querySelector('.import-confirm input'));await click(button('Save 1 reviewed expenses'));assert.equal(saved().entries[0].amount,325);assert.equal(JSON.stringify(saved()).includes('999999'),false);
+});
+
+test('changing circle discards unsaved import instead of allowing cross-circle commit',async()=>{
+ await mount([circle(),circle({id:'private',name:'Private'})]);await click(button('Import expenses'));await fill('#import-source',`date,description,amount_usd
+${today},Private example,1.00`);await click(button('Preview expenses'));await click(button('Select all eligible'));await click(document.querySelector('.import-confirm input'));await act(async()=>latest.setCircle('private'));assert.equal(document.querySelector('[role="dialog"]'),null);assert.equal(saved().entries.length,0);assert.equal(latest.currentCircle.entries.length,0);await click(button('Import expenses'));assert.equal(document.querySelector('#import-source').value,'');
+});
+
 after(async()=>{if(root)await act(async()=>root.unmount());dom.window.close();await rm(generated,{recursive:true,force:true});});
 
 // A fake network boundary lets the real provider exercise auth-event races
