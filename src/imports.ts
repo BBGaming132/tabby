@@ -6,6 +6,12 @@ export type ImportRow={date:string;title:string;amount:number;vendor?:string;cat
 export type ImportEntry=ImportRow&{shares:Share[]};
 export type ImportSelection={row:ImportRow;people:string[];selected:boolean};
 const keys=['date','description','amount_usd','vendor','category'];
+// Conservative explicit labels only; sign alone never proves a transaction is a purchase.
+export function isExplicitNonExpense(description:string,vendor='',category=''):boolean {
+ const pattern=/\b(?:credit[ -]?card payment|card (?:repayment|payment)|cc payment|payment (?:thank you|received)|thank you payment|(?:bank|balance|wire|ach|account) transfer|transfer (?:to|from)|cash (?:advance|withdrawal)|atm withdrawal|refund|reimbursement|pending transaction)\b/i;
+ const categoryPattern=/^(?:payments?|transfers?|refunds?|credits?|reimbursements?|pending|balance transfers?|credit card payments?)$/i;
+ return [description,vendor,category].some(v=>pattern.test(v))||categoryPattern.test(category.trim());
+}
 const likelySensitive=(s:string)=>/\d{9,}|(?:\d[ -]?){12,}|(?:acct|account|card|routing)\s*(?:(?:number|ending|ending in|last 4)\s*)?[#x*•:-]*\s*\d{4,}/i.test(s)||/[xX*•]{3,}\s*\d{4,}/.test(s);
 const plain=(v:unknown,limit:number,field:string,required=false):string=>{
  if(v===undefined||v===null){if(required)throw Error(`${field} is required.`);return '';}
@@ -15,6 +21,7 @@ const plain=(v:unknown,limit:number,field:string,required=false):string=>{
 function rowFrom(raw:Record<string,unknown>):ImportRow{
  const date=plain(raw.date,10,'Date',true),title=plain(raw.description,120,'Description',true),amount=plain(raw.amount_usd,12,'Amount',true),vendor=plain(raw.vendor,120,'Vendor'),category=plain(raw.category,60,'Category');
  if(!isValidDate(date)||date<'1900-01-01'||date>'2200-12-31')throw Error('Date must be YYYY-MM-DD.');
+ if(isExplicitNonExpense(title,vendor,category))throw Error('Explicit payments, transfers, refunds, reimbursements and pending transactions cannot be imported as expenses.');
  if([title,vendor,category].some(likelySensitive))throw Error('Remove account/card identifiers or long numeric identifiers from the selected text.');
  if(['=','+','-','@'].includes(title[0])||['=','+','-','@'].includes(vendor[0])||['=','+','-','@'].includes(category[0]))throw Error('Formula-like cells are not accepted.');
  const cents=parseMoney(amount);if(cents<1||cents>100_000_000)throw Error('Enter a positive USD expense between $0.01 and $1,000,000. Credits, transfers and payments must stay out of this import.');
@@ -91,20 +98,21 @@ function mapAmount(raw:string){
  const cents=parseMoney(s.replace(/,/g,''));return {cents,negative};
 }
 /** Maps a bank CSV in memory. Unmapped columns are never saved. The user must decide sign convention explicitly. */
-export function parseMappedCSV(text:string,map:CsvMapping):{entries:ImportRow[];excluded:number}{
+export function parseMappedCSV(text:string,map:CsvMapping):{entries:ImportRow[];excluded:number;excludedNonExpenses:number}{
  const header=csvImportHeaders(text);const input=csvRows(text.replace(/^\uFEFF/,'')).slice(1);
  const fields=[map.date,map.description,map.amount,map.vendor,map.category].filter((i):i is number=>i!==undefined);
  if(fields.some(i=>!Number.isInteger(i)||i<0||i>=header.length)||new Set(fields).size!==fields.length)throw Error('Choose distinct date, description, and amount columns and optional merchant/category columns.');
  if(!['positive','negative'].includes(map.expenseSign)||!['iso','mdy'].includes(map.dateFormat))throw Error('Choose the date and expense-sign formats.');
- const entries:ImportRow[]=[];let excluded=0;
+ const entries:ImportRow[]=[];let excluded=0,excludedNonExpenses=0;
  for(const [i,cells] of input.entries()){
   try{
    if(cells.length!==header.length)throw Error('Column count differs from header.');
    const {cents,negative}=mapAmount(cells[map.amount]);if(cents===0||negative!==(map.expenseSign==='negative')){excluded++;continue;}
+   if(isExplicitNonExpense(cells[map.description],map.vendor===undefined?'':cells[map.vendor],map.category===undefined?'':cells[map.category])){excludedNonExpenses++;continue;}
    let date=cells[map.date].trim();if(map.dateFormat==='mdy'){const m=/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(date);if(!m)throw Error('Expected M/D/YYYY with a four-digit year.');date=`${m[3]}-${m[1].padStart(2,'0')}-${m[2].padStart(2,'0')}`;}
    entries.push(rowFrom({date,description:cells[map.description],amount_usd:(cents/100).toFixed(2),vendor:map.vendor===undefined?undefined:cells[map.vendor],category:map.category===undefined?undefined:cells[map.category]}));
   }catch(e){throw Error(`CSV row ${i+2}: ${e instanceof Error?e.message:'Invalid data.'}`);}
  }
  if(!entries.length)throw Error('No candidate expenses match the chosen sign. Check your bank CSV convention.');
- return {entries,excluded};
+ return {entries,excluded,excludedNonExpenses};
 }
