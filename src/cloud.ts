@@ -43,6 +43,10 @@ export class Cloud {
     if (error) throw error;
     return data;
   }
+  async resendConfirmation(email:string) {
+    const {error}=await this.client.auth.resend({type:'signup',email:email.trim(),options:{emailRedirectTo:this.redirect()}});
+    if(error)throw error;
+  }
   async resetPassword(email: string) {
     const { error } = await this.client.auth.resetPasswordForEmail(email.trim(), { redirectTo: this.redirect() });
     if (error) throw error;
@@ -53,7 +57,7 @@ export class Cloud {
     if (error) throw error;
   }
   async signOut() {
-    const { error } = await this.client.auth.signOut();
+    const { error } = await this.client.auth.signOut({scope:'local'});
     if (error) throw error;
   }
   async loadCircles(): Promise<Circle[]> {

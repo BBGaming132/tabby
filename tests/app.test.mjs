@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { JSDOM } from 'jsdom';
 
 // Compile the real app and provider, with live backend configuration omitted.
-// This suite exercises demo UI + store together; browser layout and live RLS
+// The runtime without configured cloud must stay signed out. Browser layout and live RLS
 // are verified separately, rather than simulated by a DOM without layout.
 const generated = await mkdtemp(path.join(process.cwd(), 'tests/.app-runtime-'));
 const runtimeFile = path.join(generated, 'runtime.mjs');
@@ -35,24 +35,70 @@ function Probe() { latest = useTabby(); return null; }
 let root;
 function dateKey(offset=0) { const d=new Date();d.setDate(d.getDate()+offset);return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; }
 const today = dateKey();
-const personA = {id:'you',name:'You'}, personB={id:'mom',name:'Mom'};
-function circle(overrides={}) { return {id:'family',name:'Test family',members:[personA,personB],entries:[],recurring:[],...overrides}; }
+const personA = {id:'you',name:'You',userId:'private-user'}, personB={id:'mom',name:'Mom',userId:'private-other'};
+function circle(overrides={}) { return {id:'family',name:'Test family',ownerId:'private-user',members:[personA,personB],entries:[],recurring:[],...overrides}; }
+let stateRecords=[];let activeSession;
 async function mount(fixtures=[circle()], clear=true) {
-  if (root) await act(async()=>root.unmount());
-  if(clear){localStorage.clear();sessionStorage.clear();history.replaceState(null,'','/');localStorage.setItem('tabby-demo-v1',JSON.stringify(fixtures));}
-  document.body.innerHTML='<div id="app"></div>';
-  root=createRoot(document.getElementById('app'));
-  await act(async()=>root.render(React.createElement(TabbyProvider,null,React.createElement(Probe),React.createElement(App))));
+ if(clear)stateRecords=structuredClone(fixtures);
+ const ctl=await mountAuth({initial:session,load:async()=>structuredClone(stateRecords)});ctl.records=stateRecords;activeSession=ctl;return ctl;
 }
 function button(text, scope=document) {const found=[...scope.querySelectorAll('button')].find(e=>e.textContent.trim()===text);assert.ok(found,`Button '${text}' should be present`);return found;}
 async function click(element){await act(async()=>element.click());}
 async function fill(selector,value){const el=document.querySelector(selector);assert.ok(el,`Field ${selector} should exist`);const proto=el instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:el instanceof HTMLSelectElement?HTMLSelectElement.prototype:HTMLInputElement.prototype;await act(async()=>{Object.getOwnPropertyDescriptor(proto,'value').set.call(el,value);el.dispatchEvent(new Event(el instanceof HTMLSelectElement?'change':'input',{bubbles:true}));});}
 async function submit(){const form=document.querySelector('[role="dialog"] form');assert.ok(form,'Dialog form exists');await act(async()=>form.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true})));}
-function saved(){return JSON.parse(localStorage.getItem('tabby-demo-v1'))[0];}
+function saved(){return stateRecords[0];}
 function payment(amount=2500){return {kind:'payment',title:'Paid back',amount,payerId:'you',recipientId:'mom',shares:[],date:today};}
 function expense(amount=10000){return {kind:'expense',title:'Shared groceries',amount,payerId:'mom',shares:[{personId:'you',amount:amount/2},{personId:'mom',amount:amount/2}],date:today};}
 
-test('demo expense persists after unmount and remount with exact shares', async()=>{
+after(async()=>{if(root)await act(async()=>root.unmount());dom.window.close();await rm(generated,{recursive:true,force:true});});
+
+// A fake network boundary lets the real provider exercise auth-event races
+// without creating accounts, sending mail, or touching the live database.
+const authRuntimeFile=path.join(generated,'auth-runtime.mjs');
+await build({
+ stdin:{contents:`export { default as App } from './src/App'; export { TabbyProvider, useTabby } from './src/store';`,resolveDir:process.cwd(),loader:'tsx'},
+ bundle:true,format:'esm',platform:'node',outfile:authRuntimeFile,external:['react','react-dom','react-dom/client'],loader:{'.css':'empty'},jsx:'automatic',logLevel:'silent',
+ define:{'import.meta.env.VITE_TABBY_AI_AVAILABLE':'\"true\"','import.meta.env.VITE_ONBOARDING_READY':'undefined','import.meta.env.VITE_SUPABASE_URL':'"https://mock.test"','import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY':'"publishable-test"'},
+ plugins:[{name:'fake-cloud-boundary',setup(b){b.onResolve({filter:/^\.\/cloud$/},()=>({path:'mock-cloud',namespace:'qa'}));b.onLoad({filter:/.*/,namespace:'qa'},()=>({loader:'js',contents:`
+ const ctl=()=>globalThis.__tabbyCloudControl;
+ export class Cloud {
+ client={auth:{onAuthStateChange(callback){ctl().listeners.add(callback);queueMicrotask(()=>callback('INITIAL_SESSION',ctl().session));return {data:{subscription:{unsubscribe(){ctl().listeners.delete(callback)}}}}}}};
+ async getSession(){ctl().getSessionCalls++;return ctl().session;}
+ async loadCircles(){ctl().loadCalls++;return ctl().load();}
+ async importExpenses(circleId,batchId,rows){ctl().imports.push({circleId,batchId,rows:JSON.parse(JSON.stringify(rows))});const c=ctl().records?.find(x=>x.id===circleId);if(c)c.entries.push(...rows.map(r=>({...r,id:crypto.randomUUID(),kind:'expense',status:'confirmed',payerId:c.members.find(p=>p.userId===ctl().session.user.id).id,createdBy:ctl().session.user.id,createdAt:new Date().toISOString(),importBatchId:batchId})));}
+ async undoImport(circleId,batchId){const c=ctl().records.find(x=>x.id===circleId);c.entries.filter(e=>e.importBatchId===batchId).forEach(e=>e.status='void');}
+ async addEntry(circleId,e){ctl().records.find(x=>x.id===circleId).entries.push(structuredClone(e));}
+ async voidEntry(id){ctl().records.flatMap(c=>c.entries).find(e=>e.id===id).status='void';}
+ async confirmPayment(id){ctl().records.flatMap(c=>c.entries).find(e=>e.id===id).status='confirmed';}
+ async createPersonal(name,personName){const id=crypto.randomUUID();ctl().records.push({id,name,ownerId:ctl().session.user.id,personalOnly:true,personalMovements:[],members:[{id:'owner-person',name:personName,userId:ctl().session.user.id}],entries:[],recurring:[]});return id;}
+ async importMovements(circleId,batchId,rows){ctl().records.find(x=>x.id===circleId).personalMovements.push(...rows.map(r=>({...r,id:crypto.randomUUID(),batchId,status:'active'})));}
+ async undoMovements(circleId,batchId){ctl().records.find(x=>x.id===circleId).personalMovements.filter(r=>r.batchId===batchId).forEach(r=>r.status='void');}
+ async createInvite(){throw Error('Not authorized in this test.');}
+
+ async askAssistant(circleId,payload){ctl().assistantRequests.push({circleId,payload:JSON.parse(JSON.stringify(payload))});return ctl().assistantResponse(payload);}
+ async acceptInvite(token){ctl().inviteCalls++;return ctl().accept(token);}
+ async signIn(email,password){ctl().signIns.push({email,password});if(ctl().signInError)throw Error(ctl().signInError);ctl().session=ctl().nextSession;for(const cb of ctl().listeners)cb('SIGNED_IN',ctl().nextSession);return {};}
+ async signOut(){for(const cb of ctl().listeners)cb('SIGNED_OUT',null);}
+ async updatePassword(password){ctl().passwordUpdates.push(password);} async resetPassword(email){ctl().resets.push(email);if(ctl().emailError)throw Error(ctl().emailError);} async resendConfirmation(email){ctl().resends.push(email);if(ctl().emailError)throw Error(ctl().emailError);} async signUp(email,password,name){ctl().signUps.push({email,password,name});if(ctl().emailError)throw Error(ctl().emailError);return {session:null};}
+ }
+ `}));}}],
+});
+const AuthRuntime=await import(pathToFileURL(authRuntimeFile).href);
+function deferred(){let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no});return {promise,resolve,reject};}
+const session={user:{id:'private-user',email:'qa@example.invalid',email_confirmed_at:'2026-12-01T00:00:00Z',is_anonymous:false,user_metadata:{display_name:'QA'}}};
+const privateCircle=circle({id:'private-circle',name:'Private live household',ownerId:'private-user',members:[{id:'private-person',name:'QA',userId:'private-user'}]});
+async function mountAuth({invite='',initial=null,load=async()=>[privateCircle],accept=async()=>privateCircle.id}={}){
+ if(root)await act(async()=>root.unmount());
+ localStorage.clear();sessionStorage.clear();history.replaceState(null,'',invite?'/#invite='+invite:'/');localStorage.setItem('tabby-demo-v1',JSON.stringify([{...circle(),name:'Legacy sample data must not be rendered'}]));
+ globalThis.__tabbyCloudControl={listeners:new Set(),session:initial,nextSession:session,load,accept,loadCalls:0,inviteCalls:0,getSessionCalls:0,imports:[],assistantRequests:[],signIns:[],signUps:[],resets:[],resends:[],passwordUpdates:[],assistantResponse:()=>{throw Error('Assistant unconfigured in this test')}};
+ function AuthProbe(){latest=AuthRuntime.useTabby();return null;}
+ document.body.innerHTML='<div id="app"></div>';root=createRoot(document.getElementById('app'));
+ await act(async()=>root.render(React.createElement(AuthRuntime.TabbyProvider,null,React.createElement(AuthProbe),React.createElement(AuthRuntime.App))));
+ return globalThis.__tabbyCloudControl;
+}
+async function emitAuth(ctl,event,value){await act(async()=>{ctl.session=value;for(const cb of ctl.listeners)cb(event,value);});}
+
+test('cloud expense persists after unmount and remount with exact shares', async()=>{
   await mount();
   await act(async()=>latest.addEntry({...expense(10000),title:'Remember this receipt'}));
   assert.equal(saved().entries[0].amount,10000);
@@ -87,7 +133,7 @@ test('pending payment does not settle balance; only recipient can confirm',async
   assert.equal(latest.currentCircle.entries[1].status,'pending');
   assert.ok(document.body.textContent.includes('$50.00'));
   await act(async()=>assert.rejects(latest.confirmPayment(latest.currentCircle.entries[1].id),/Only the recipient/));
-  await act(async()=>latest.switchPerson('mom'));
+  await emitAuth(activeSession,'SIGNED_IN',{user:{...session.user,id:'private-other',email:'other@example.invalid'}});
   const record=latest.currentCircle.entries[1];
   await act(async()=>latest.confirmPayment(record.id));
   assert.equal(latest.currentCircle.entries[1].status,'confirmed');
@@ -119,13 +165,9 @@ test('voiding a recurring posting restores its review without losing history',as
   assert.equal(saved().entries.length,2);assert.equal(saved().entries[0].status,'void');assert.equal(saved().entries[1].status,'confirmed');
 });
 
-test('demo cannot create invitations or leak a fake shared link',async()=>{
-  await mount();await click(button('Invite someone'));
-  assert.ok(document.querySelector('[role="dialog"]').textContent.includes('Invite links are available in your own account'));
-  assert.equal([...document.querySelectorAll('button')].some(b=>b.textContent.trim()==='Create invitation link'),false);
-  await act(async()=>assert.rejects(latest.createInvite('mom'),/Sign in to invite/));
+test('signed-out visitors cannot create invitations or access ledger',async()=>{
+ await mountAuth();assert.equal(latest.mode,'signed-out');assert.equal(latest.circles.length,0);await act(async()=>assert.rejects(latest.createInvite('mom'),/Sign in/));
 });
-
 test('import entry point previews, blocks duplicates, requires scope review and undoes exactly one batch',async()=>{
  await mount([circle({entries:[{...expense(),payerId:'you',id:'existing',status:'confirmed'}]})]);
  await click(button('Import expenses'));assert.ok(document.querySelector('#import-source'));
@@ -166,56 +208,21 @@ test('permanently private ledger displays spending only, blocks sharing, and sep
  await click(button('Log movements'));await fill('#movement-source','date,description,amount_usd,type,direction\n2026-12-01,Example card payment,259.00,card_payment,out');await click(button('Preview movement CSV'));assert.equal(document.querySelector('[aria-label="Select movement 1"]').disabled,true);await click(button('Undo movement batch'));await click(button('Confirm movement undo'));assert.ok(latest.currentCircle.personalMovements.every(m=>m.status==='void'));assert.equal(latest.currentCircle.entries[0].status,'confirmed');await click(document.querySelector('[aria-label="Close dialog"]'));assert.match(document.body.textContent,/31\.33/);assert.equal(document.body.textContent.includes('259.00'),false);
 });
 
-after(async()=>{if(root)await act(async()=>root.unmount());dom.window.close();await rm(generated,{recursive:true,force:true});});
-
-// A fake network boundary lets the real provider exercise auth-event races
-// without creating accounts, sending mail, or touching the live database.
-const authRuntimeFile=path.join(generated,'auth-runtime.mjs');
-await build({
- stdin:{contents:`export { default as App } from './src/App'; export { TabbyProvider, useTabby } from './src/store';`,resolveDir:process.cwd(),loader:'tsx'},
- bundle:true,format:'esm',platform:'node',outfile:authRuntimeFile,external:['react','react-dom','react-dom/client'],loader:{'.css':'empty'},jsx:'automatic',logLevel:'silent',
- define:{'import.meta.env.VITE_TABBY_AI_AVAILABLE':'\"true\"','import.meta.env.VITE_ONBOARDING_READY':'undefined','import.meta.env.VITE_SUPABASE_URL':'"https://mock.test"','import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY':'"publishable-test"'},
- plugins:[{name:'fake-cloud-boundary',setup(b){b.onResolve({filter:/^\.\/cloud$/},()=>({path:'mock-cloud',namespace:'qa'}));b.onLoad({filter:/.*/,namespace:'qa'},()=>({loader:'js',contents:`
- const ctl=()=>globalThis.__tabbyCloudControl;
- export class Cloud {
- client={auth:{onAuthStateChange(callback){ctl().listeners.add(callback);queueMicrotask(()=>callback('INITIAL_SESSION',ctl().session));return {data:{subscription:{unsubscribe(){ctl().listeners.delete(callback)}}}}}}};
- async getSession(){ctl().getSessionCalls++;return ctl().session;}
- async loadCircles(){ctl().loadCalls++;return ctl().load();}
- async importExpenses(circleId,batchId,rows){ctl().imports.push({circleId,batchId,rows:JSON.parse(JSON.stringify(rows))});}
- async askAssistant(circleId,payload){ctl().assistantRequests.push({circleId,payload:JSON.parse(JSON.stringify(payload))});return ctl().assistantResponse(payload);}
- async acceptInvite(token){ctl().inviteCalls++;return ctl().accept(token);}
- async signIn(){for(const cb of ctl().listeners)cb('SIGNED_IN',ctl().nextSession);return {};}
- async signOut(){for(const cb of ctl().listeners)cb('SIGNED_OUT',null);}
- async updatePassword(){} async resetPassword(){} async signUp(){return {session:null};}
- }
- `}));}}],
-});
-const AuthRuntime=await import(pathToFileURL(authRuntimeFile).href);
-function deferred(){let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no});return {promise,resolve,reject};}
-const session={user:{id:'private-user',email:'qa@example.invalid',user_metadata:{display_name:'QA'}}};
-const privateCircle=circle({id:'private-circle',name:'Private live household',ownerId:'private-user',members:[{id:'private-person',name:'QA',userId:'private-user'}]});
-async function mountAuth({invite='',initial=null,load=async()=>[privateCircle],accept=async()=>privateCircle.id}={}){
- if(root)await act(async()=>root.unmount());
- localStorage.clear();sessionStorage.clear();history.replaceState(null,'',invite?'/#invite='+invite:'/');localStorage.setItem('tabby-demo-v1',JSON.stringify([circle()]));
- globalThis.__tabbyCloudControl={listeners:new Set(),session:initial,nextSession:session,load,accept,loadCalls:0,inviteCalls:0,getSessionCalls:0,imports:[],assistantRequests:[],assistantResponse:()=>{throw Error('Assistant unconfigured in this test')}};
- function AuthProbe(){latest=AuthRuntime.useTabby();return null;}
- document.body.innerHTML='<div id="app"></div>';root=createRoot(document.getElementById('app'));
- await act(async()=>root.render(React.createElement(AuthRuntime.TabbyProvider,null,React.createElement(AuthProbe),React.createElement(AuthRuntime.App))));
- return globalThis.__tabbyCloudControl;
-}
-async function emitAuth(ctl,event,value){await act(async()=>{for(const cb of ctl.listeners)cb(event,value);});}
-
-test('a signed-out live visitor sees sign-in and can opt into demo separately',async()=>{
- await mountAuth();
- assert.equal(latest.mode,'signed-out');
- assert.equal(latest.currentCircle,undefined);
- assert.ok(document.querySelector('#auth-email'));
- assert.ok(document.body.textContent.includes('Welcome to the circle.'));
- await act(async()=>latest.enterDemo());
- assert.equal(latest.mode,'demo');
- assert.equal(latest.currentCircle.name,'Test family');
+test('signed-out visitor sees real sign-in only; stale local data cannot enter app',async()=>{
+ await mountAuth();assert.equal(latest.mode,'signed-out');assert.equal(latest.currentCircle,undefined);assert.ok(document.querySelector('#auth-email'));assert.ok(document.body.textContent.includes('Sign in to Tabby'));assert.equal(document.body.textContent.includes('Legacy sample data'),false);assert.equal(typeof latest.enterDemo,'undefined');assert.equal(document.querySelector('.auth-demo-link'),null);assert.equal(document.querySelector('.auth-story .brand').tagName,'DIV');
 });
 
+test('unconfigured frontend fails closed and blocks all account actions',async()=>{
+ if(root)await act(async()=>root.unmount());localStorage.clear();localStorage.setItem('tabby-demo-v1',JSON.stringify([circle()]));document.body.innerHTML='<div id="app"></div>';root=createRoot(document.getElementById('app'));await act(async()=>root.render(React.createElement(TabbyProvider,null,React.createElement(Probe),React.createElement(App))));assert.equal(latest.mode,'signed-out');assert.equal(latest.circles.length,0);assert.ok(button('Sign in',document.querySelector('form')).disabled);assert.match(document.body.textContent,/temporarily unavailable/);
+});
+
+test('unverified and anonymous sessions cannot load private records',async()=>{
+ const ctl=await mountAuth({initial:{user:{...session.user,email_confirmed_at:null}}});assert.equal(latest.mode,'signed-out');assert.equal(ctl.loadCalls,0);await emitAuth(ctl,'SIGNED_IN',{user:{...session.user,is_anonymous:true}});assert.equal(ctl.loadCalls,0);assert.equal(latest.circles.length,0);
+});
+
+test('sign-in, signup, reset and resend use explicit auth requests without exposing records',async()=>{
+ const ctl=await mountAuth();await fill('#auth-email','qa@example.invalid');await fill('#auth-password','incorrect-password');ctl.signInError='Invalid login credentials';await act(async()=>document.querySelector('form').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true})));assert.match(document.body.textContent,/did not match/);assert.equal(ctl.signIns.length,1);assert.equal(ctl.loadCalls,0);await click(button('Create account'));await fill('#auth-name','QA');await fill('#auth-password','fictional-password');await act(async()=>document.querySelector('form').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true})));assert.equal(ctl.signUps.length,1);assert.match(document.body.textContent,/confirmation link/);assert.equal(latest.mode,'signed-out');await click(button('Forgot password?'));ctl.emailError='Error sending recovery email';await act(async()=>document.querySelector('form').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true})));assert.match(document.body.textContent,/email service could not send/);assert.equal(ctl.resets.length,1);assert.equal(ctl.loadCalls,0);await click(button('Back to sign in'));await click(button('Resend confirmation'));ctl.emailError=null;await act(async()=>document.querySelector('form').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true})));assert.equal(ctl.resends.length,1);assert.match(document.body.textContent,/confirmation is pending/);assert.equal(ctl.loadCalls,0);
+});
 test('sign-in uses auth events only and accepts an invitation once across duplicate events',async()=>{
  const inviteResult=deferred();const ctl=await mountAuth({invite:'a'.repeat(64),accept:()=>inviteResult.promise});
  assert.equal(latest.mode,'signed-out');
@@ -226,15 +233,9 @@ test('sign-in uses auth events only and accepts an invitation once across duplic
  assert.equal(latest.mode,'cloud');assert.equal(latest.currentCircle.id,privateCircle.id);assert.equal(sessionStorage.getItem('tabby-invite'),null);
 });
 
-test('a delayed private auth load cannot replace demo data after leaving the account',async()=>{
- const loading=deferred();const ctl=await mountAuth({load:()=>loading.promise});
- await emitAuth(ctl,'SIGNED_IN',session);assert.equal(ctl.loadCalls,1);
- await act(async()=>latest.enterDemo());
- await act(async()=>loading.resolve([privateCircle]));
- assert.equal(latest.mode,'demo');assert.equal(latest.currentCircle.name,'Test family');
- assert.equal(saved().name,'Test family');assert.equal(document.body.textContent.includes('Private live household'),false);
+test('a delayed private auth load cannot repopulate after signing out',async()=>{
+ const loading=deferred();const ctl=await mountAuth({load:()=>loading.promise});await emitAuth(ctl,'SIGNED_IN',session);assert.equal(ctl.loadCalls,1);await emitAuth(ctl,'SIGNED_OUT',null);await act(async()=>loading.resolve([privateCircle]));assert.equal(latest.mode,'signed-out');assert.equal(latest.currentCircle,undefined);assert.equal(document.body.textContent.includes('Private live household'),false);
 });
-
 test('a delayed background refresh cannot repopulate live data after sign-out',async()=>{
  let refreshed;const ctl=await mountAuth({initial:session,load:async()=>[privateCircle]});
  assert.equal(latest.mode,'cloud');
